@@ -9,6 +9,8 @@
 #include <ATen/cuda/CUDAGeneratorImpl.h>  // For at::Generator and at::PhiloxCudaState
 #include "philox_unpack.cuh"  // For at::cuda::philox::unpack
 
+#include <cstdlib>
+
 #include <cutlass/numeric_types.h>
 
 #include "namespace_config.h"
@@ -21,6 +23,23 @@
 #define CHECK_CONTIGUOUS(x) TORCH_CHECK(x.is_contiguous(), #x " must be contiguous")
 
 namespace FLASH_NAMESPACE {
+
+namespace {
+
+int gqa_swap_num_splits_override() {
+    const char *env = std::getenv("INVARIANT_FA2_GQA_SWAP_NUM_SPLITS");
+    if (env == nullptr || env[0] == '\0') {
+        return -1;
+    }
+    char *end = nullptr;
+    const long value = std::strtol(env, &end, 10);
+    TORCH_CHECK(end != env && *end == '\0' && value >= 0 && value <= 128,
+                "INVARIANT_FA2_GQA_SWAP_NUM_SPLITS must be an integer in [0, 128], got ",
+                env);
+    return static_cast<int>(value);
+}
+
+}  // namespace
 
 void set_params_fprop(Flash_fwd_params &params,
                       // sizes
@@ -704,10 +723,14 @@ mha_varlen_fwd(at::Tensor &q,  // total_q x num_heads x head_size, total_q := \s
     at::Tensor softmax_lse_accum, out_accum;
     if (seqlenq_ngroups_swapped) {
         // Only apply split-k for decoding
+        const int num_splits_override = gqa_swap_num_splits_override();
+        const int effective_num_splits =
+            num_splits_override >= 0 ? num_splits_override : num_splits;
         std::tie(softmax_lse_accum, out_accum) =
             set_params_splitkv(params, batch_size, num_heads, head_size,
                                max_seqlen_k, max_seqlen_q, head_size_rounded,
-                               p_dropout, num_splits, get_num_sm(get_current_device()), opts);
+                               p_dropout, effective_num_splits,
+                               get_num_sm(get_current_device()), opts);
     }
 
     if (leftpad_k_.has_value()) {
